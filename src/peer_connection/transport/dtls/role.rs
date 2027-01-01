@@ -147,23 +147,19 @@ impl fmt::Display for RTCDtlsRole {
 /// If no role can be found we return DTLSRoleAuto
 impl From<&SessionDescription> for RTCDtlsRole {
     fn from(session_description: &SessionDescription) -> Self {
-        for media_section in &session_description.media_descriptions {
-            for attribute in &media_section.attributes {
-                if attribute.key == "setup" {
-                    if let Some(value) = &attribute.value {
-                        match value.as_str() {
-                            "active" => return RTCDtlsRole::Client,
-                            "passive" => return RTCDtlsRole::Server,
-                            _ => return RTCDtlsRole::Auto,
-                        };
-                    } else {
-                        return RTCDtlsRole::Auto;
-                    }
-                }
-            }
+        let mut attributes = session_description
+            .media_descriptions
+            .iter()
+            .flat_map(|media| &media.attributes)
+            .chain(&session_description.attributes);
+        match attributes
+            .find(|attr| attr.key == "setup")
+            .and_then(|attr| attr.value.as_deref())
+        {
+            Some("active") => RTCDtlsRole::Client,
+            Some("passive") => RTCDtlsRole::Server,
+            _ => RTCDtlsRole::Auto,
         }
-
-        RTCDtlsRole::Auto
     }
 }
 
@@ -228,6 +224,19 @@ a=setup:";
                 "No MediaDescriptions",
                 NO_MEDIA.to_owned(),
                 RTCDtlsRole::Auto,
+            ),
+            (
+                "Session setup applies when the media section omits it",
+                MEDIA_NO_SETUP.replace("m=application", "a=setup:active\nm=application"),
+                RTCDtlsRole::Client,
+            ),
+            (
+                "Media setup overrides session setup",
+                format!(
+                    "{}passive\n",
+                    MEDIA_SETUP_DECLARED.replace("m=application", "a=setup:active\nm=application")
+                ),
+                RTCDtlsRole::Server,
             ),
             (
                 "MediaDescription, no setup",

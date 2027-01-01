@@ -311,7 +311,6 @@ use crate::statistics::StatsSelector;
 use crate::statistics::accumulator::RTCStatsAccumulator;
 use crate::statistics::report::RTCStatsReport;
 use ::sdp::description::session::Origin;
-use ::sdp::util::ConnectionRole;
 use ice::AgentConfig;
 use ice::candidate::{Candidate, unmarshal_candidate};
 use interceptor::{Interceptor, Registry};
@@ -951,10 +950,9 @@ impl RTCPeerConnection {
     ///
     /// # DTLS Role Selection
     ///
-    /// The answer automatically determines the appropriate DTLS role:
-    /// - Uses `answering_dtls_role` from settings if configured
-    /// - Defaults to `Client` (active) for lower latency
-    /// - Uses `Server` (passive) if remote is ICE-Lite
+    /// Advertises the role selected by the DTLS transport. An explicit
+    /// remote setup takes precedence over the configured answering role.
+    /// Renegotiation retains the established transport role.
     ///
     /// # Specification
     ///
@@ -981,31 +979,14 @@ impl RTCPeerConnection {
             return Err(Error::ErrIncorrectSignalingState);
         }
 
-        let mut connection_role = self.setting_engine.answering_dtls_role.to_connection_role();
-        // RFC 5763 §5: "The answerer MUST use either a setup attribute value of setup:active or
-        // setup:passive." `actpass` is an offer-only value, so an answering role of
-        // `RTCDtlsRole::Auto` — which maps to it — means "no preference" and has to be resolved
-        // to a concrete role here, exactly like `Unspecified`.
-        //
-        // Letting `actpass` through leaves the role genuinely unnegotiated: the answerer falls
-        // back to its own `answering_dtls_role`, and the offerer, seeing no explicit role in the
-        // answer, falls back to *its* configured role. When those agree — e.g. an offerer pinned
-        // to `Client` answered by a peer configured `Auto` — both endpoints become the DTLS
-        // client, both wait for a ClientHello, and the handshake never completes.
-        if matches!(
-            connection_role,
-            ConnectionRole::Unspecified | ConnectionRole::Actpass
-        ) {
-            connection_role = DEFAULT_DTLS_ROLE_ANSWER.to_connection_role();
-
-            if let Some(remote_description) = self.remote_description()
-                && let Some(parsed) = remote_description.parsed.as_ref()
-                && is_lite_set(parsed)
-                && !self.setting_engine.candidates.ice_lite
-            {
-                connection_role = RTCDtlsRole::Server.to_connection_role();
-            }
+        // set_remote_description prepares DTLS before we answer. Advertise
+        // that exact role, including on subsequent offers from either side.
+        // An unprepared transport must never put actpass in an answer.
+        let connection_role = match self.dtls_transport().role() {
+            role @ (RTCDtlsRole::Client | RTCDtlsRole::Server) => role,
+            _ => DEFAULT_DTLS_ROLE_ANSWER,
         }
+        .to_connection_role();
 
         let mut d = self.generate_matched_sdp(
             false, /*includeUnmatched */
@@ -2849,6 +2830,43 @@ mod tests {
             )
             .unwrap();
         offerer.create_offer(None).unwrap()
+    }
+
+    #[test]
+    fn answer_uses_the_transport_role_for_ice_lite_and_explicit_setup() {
+        for (setup, expected) in [
+            ("actpass", RTCDtlsRole::Client),
+            ("passive", RTCDtlsRole::Client),
+            ("active", RTCDtlsRole::Server),
+        ] {
+            let now = Instant::now();
+            let mut offerer = RTCPeerConnectionBuilder::new()
+                .with_setting_engine(SettingEngineBuilder::new().with_lite(true).build())
+                .build(now)
+                .unwrap();
+            offerer.create_data_channel("signal", None).unwrap();
+            let offer = offerer.create_offer(None).unwrap();
+            assert!(offer.sdp.contains("a=ice-lite"));
+            let offer = RTCSessionDescription::offer(
+                offer
+                    .sdp
+                    .replace("a=setup:actpass", &format!("a=setup:{setup}")),
+            )
+            .unwrap();
+            let mut pc = RTCPeerConnectionBuilder::new()
+                .with_setting_engine(
+                    SettingEngineBuilder::new()
+                        .with_answering_dtls_role(RTCDtlsRole::Client)
+                        .build(),
+                )
+                .build(now)
+                .unwrap();
+            pc.set_remote_description(now, offer).unwrap();
+            assert_eq!(pc.dtls_transport().role(), expected);
+            let answer = pc.create_answer(None).unwrap();
+            assert_eq!(RTCDtlsRole::from(answer.parsed.as_ref().unwrap()), expected);
+            pc.set_local_description(now, answer).unwrap();
+        }
     }
 
     fn rollback() -> RTCSessionDescription {
