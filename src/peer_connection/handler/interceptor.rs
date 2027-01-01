@@ -236,7 +236,7 @@ impl<'a> InterceptorHandler<'a> {
         if self.bind_declared_ssrc(now, ssrc, payload_type) {
             return;
         }
-        if self.bind_undeclared_ssrc(now, ssrc, payload_type) {
+        if self.bind_undeclared_ssrc(now, ssrc, payload_type, rtp_header) {
             return;
         }
         self.bind_by_rid(now, ssrc, payload_type, rtp_header);
@@ -409,30 +409,50 @@ impl<'a> InterceptorHandler<'a> {
         true
     }
 
-    /// The single-media-section shortcut: an SSRC absent from the SDP, resolved by there being
-    /// only one place it could belong to.
+    /// Resolve an undeclared SSRC by negotiated MID or, for a single
+    /// media section, by the sole receiver. Never guess between sections.
     fn bind_undeclared_ssrc(
         &mut self,
         now: Instant,
         ssrc: SSRC,
         payload_type: PayloadType,
+        header: &rtp::Header,
     ) -> bool {
-        if self.rtp_transceivers.len() != 1 {
-            // it is multi-media-section case, let's use the rid path
-            return false;
-        }
-
-        if let Some(transceiver) = self.rtp_transceivers.first()
-            && let Some(receiver) = transceiver.receiver()
-            && !receiver.track().codings().is_empty()
-        {
-            // it is rid-based, let's use the rid path
-            return false;
-        }
-
-        let Some(transceiver) = self.rtp_transceivers.first_mut() else {
+        let id = if self.rtp_transceivers.len() == 1 {
+            0
+        } else {
+            let (extension, audio, _) =
+                self.media_engine
+                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
+                        uri: ::sdp::extmap::SDES_MID_URI.to_owned(),
+                    });
+            if !audio || !header.extension {
+                return false;
+            }
+            let Some(mid) = header.get_extension(extension as u8) else {
+                return false;
+            };
+            let Some(id) = self.rtp_transceivers.iter().position(|t| {
+                t.kind() == crate::rtp_transceiver::rtp_sender::RtpCodecKind::Audio
+                    && t.mid()
+                        .as_ref()
+                        .is_some_and(|m| m.as_bytes() == mid.as_ref())
+            }) else {
+                return false;
+            };
+            id
+        };
+        let Some(transceiver) = self.rtp_transceivers.get_mut(id) else {
             return false;
         };
+        if !transceiver.current_direction().has_recv()
+            || transceiver
+                .receiver()
+                .as_ref()
+                .is_none_or(|r| !r.track().codings().is_empty())
+        {
+            return false;
+        }
         // Get kind and mid before borrowing receiver mutably
         let kind = transceiver.kind();
         let mid = transceiver.mid().clone().unwrap_or_default();
@@ -483,12 +503,10 @@ impl<'a> InterceptorHandler<'a> {
 
         // Create inbound stream accumulator before firing OnOpen event
         // Note: undeclared SSRC case doesn't have RTX/FEC info
-        self.stats.get_or_create_inbound_rtp_streams(
-            ssrc, kind, &track_id, &mid, None, None,
-            0, // Undeclared SSRC is always for the first transceiver
-        );
+        self.stats
+            .get_or_create_inbound_rtp_streams(ssrc, kind, &track_id, &mid, None, None, id);
 
-        self.emit_on_open(now, 0, track_id, stream_id, ssrc, None);
+        self.emit_on_open(now, id, track_id, stream_id, ssrc, None);
         true
     }
 
@@ -1193,6 +1211,73 @@ mod stream_binding_tests {
             self.bound.lock().unwrap().push(info.clone());
         }
         fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    }
+
+    #[test]
+    fn bundled_audio_with_no_ssrc_requires_the_negotiated_mid() {
+        let mut me = MediaEngine::default();
+        me.register_default_codecs().unwrap();
+        let mid = ::sdp::extmap::SDES_MID_URI;
+        me.register_header_extension(
+            RTCRtpHeaderExtensionCapability { uri: mid.into() },
+            RtpCodecKind::Audio,
+            None,
+        )
+        .unwrap();
+        me.update_header_extension(1, mid, RtpCodecKind::Audio)
+            .unwrap();
+        let mut transceivers = vec![];
+        for id in ["0", "1"] {
+            let mut t = RTCRtpTransceiverInternal::new(
+                RtpCodecKind::Audio,
+                None,
+                RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    streams: vec![],
+                    send_encodings: vec![],
+                },
+            );
+            t.set_mid(id.into()).unwrap();
+            t.set_current_direction(RTCRtpTransceiverDirection::Recvonly);
+            let r = t.receiver_mut().as_mut().unwrap();
+            let mut opus = codec(111, "audio/opus", "");
+            opus.rtp_codec.clock_rate = 48000;
+            opus.rtp_codec.channels = 2;
+            r.set_codec_preferences(vec![opus]);
+            r.set_track(MediaStreamTrack::new(
+                String::new(),
+                id.into(),
+                id.into(),
+                RtpCodecKind::Audio,
+                vec![],
+            ));
+            transceivers.push(t);
+        }
+        let mut stats = RTCStatsAccumulator::new();
+        let mut ctx = InterceptorHandlerContext::default();
+        let mut recorder = Recorder::default();
+        let mut handler =
+            InterceptorHandler::new(&mut ctx, &mut transceivers, &me, &mut recorder, &mut stats);
+        let mut header = rtp::Header {
+            extension: true,
+            extension_profile: 0xBEDE,
+            payload_type: 111,
+            ssrc: 10,
+            ..Default::default()
+        };
+        assert!(!handler.bind_undeclared_ssrc(Instant::now(), 10, 111, &header));
+        header.set_extension(1, Bytes::from_static(b"x")).unwrap();
+        assert!(!handler.bind_undeclared_ssrc(Instant::now(), 10, 111, &header));
+        header.set_extension(1, Bytes::from_static(b"1")).unwrap();
+        assert!(handler.bind_undeclared_ssrc(Instant::now(), 10, 111, &header));
+        header.set_extension(1, Bytes::from_static(b"0")).unwrap();
+        assert!(handler.bind_undeclared_ssrc(Instant::now(), 12, 111, &header));
+        for (t, expected) in transceivers.iter().zip([12, 10]) {
+            assert_eq!(
+                t.receiver().as_ref().unwrap().track().ssrcs().next(),
+                Some(expected)
+            );
+        }
     }
 
     /// A receiver for a remote track whose SSRC was declared in the SDP but whose codec is not yet

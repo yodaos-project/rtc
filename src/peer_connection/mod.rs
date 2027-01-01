@@ -2871,6 +2871,12 @@ mod tests {
 
     #[test]
     fn receivers_without_msid_keep_distinct_track_ids() {
+        for declare_ssrc in [false, true] {
+            check_receivers_without_msid(declare_ssrc);
+        }
+    }
+
+    fn check_receivers_without_msid(declare_ssrc: bool) {
         let mut sender = media_pc();
         let mut peer = media_pc();
         for id in ["one", "two"] {
@@ -2891,10 +2897,15 @@ mod tests {
             let sdp = offer
                 .sdp
                 .split("\r\n")
-                .filter(|line| !line.contains("msid:"))
+                .filter(|line| {
+                    !line.contains("msid:") && (declare_ssrc || !line.starts_with("a=ssrc:"))
+                })
                 .collect::<Vec<_>>()
                 .join("\r\n");
-            assert_eq!(sdp.matches(" cname:").count(), 2);
+            assert_eq!(
+                sdp.matches(" cname:").count(),
+                if declare_ssrc { 2 } else { 0 }
+            );
             sender.set_local_description(now, offer).unwrap();
             peer.set_remote_description(now, RTCSessionDescription::offer(sdp).unwrap())
                 .unwrap();
