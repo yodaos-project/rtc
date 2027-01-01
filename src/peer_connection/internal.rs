@@ -843,6 +843,18 @@ impl RTCPeerConnection {
             vec![]
         };
 
+        let declared: HashSet<_> = incoming_tracks
+            .iter()
+            .flat_map(|t| [t.ssrc, t.rtx_ssrc, t.fec_ssrc])
+            .flatten()
+            .collect();
+        for t in &mut self.rtp_transceivers {
+            if !t.current_direction().has_recv()
+                && let Some(receiver) = t.receiver_mut()
+            {
+                receiver.clear_learned_audio();
+            }
+        }
         let only_one_rtp_transceiver = self.rtp_transceivers.len() == 1;
 
         for mut incoming_track in incoming_tracks.into_iter() {
@@ -929,6 +941,16 @@ impl RTCPeerConnection {
                     // The bind happens once the codec is known, in the endpoint handler's
                     // `find_track_id_by_ssrc`.
                 } else if only_one_rtp_transceiver || incoming_track.kind == RtpCodecKind::Audio {
+                    // Peers may stop sending MID after we acknowledge an
+                    // SSRC. Keep that binding across an unchanged answer.
+                    if receiver.track().track_id() == &incoming_track.track_id
+                        && receiver.track().stream_id() == &incoming_track.stream_id
+                        && receiver
+                            .learned_audio_ssrc()
+                            .is_some_and(|ssrc| !declared.contains(&ssrc))
+                    {
+                        continue;
+                    }
                     // For bundled audio, learn the SSRC only from a packet
                     // carrying the negotiated MID. Never guess by arrival order.
                     receiver.set_track(MediaStreamTrack::new(
