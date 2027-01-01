@@ -2869,6 +2869,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn receivers_without_msid_keep_distinct_track_ids() {
+        let mut sender = media_pc();
+        let mut peer = media_pc();
+        for id in ["one", "two"] {
+            sender
+                .add_track(MediaStreamTrack::new(
+                    id.into(),
+                    id.into(),
+                    id.into(),
+                    RtpCodecKind::Audio,
+                    vec![Default::default()],
+                ))
+                .unwrap();
+        }
+        let mut first = vec![];
+        for _ in 0..2 {
+            let now = Instant::now();
+            let offer = sender.create_offer(None).unwrap();
+            let sdp = offer
+                .sdp
+                .split("\r\n")
+                .filter(|line| !line.contains("msid:"))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            assert_eq!(sdp.matches(" cname:").count(), 2);
+            sender.set_local_description(now, offer).unwrap();
+            peer.set_remote_description(now, RTCSessionDescription::offer(sdp).unwrap())
+                .unwrap();
+            let answer = peer.create_answer(None).unwrap();
+            peer.set_local_description(now, answer.clone()).unwrap();
+            sender.set_remote_description(now, answer).unwrap();
+            let ids: Vec<_> = peer
+                .rtp_transceivers
+                .iter()
+                .map(|t| t.receiver().as_ref().unwrap().track().track_id().clone())
+                .collect();
+            assert_eq!(ids.len(), 2);
+            assert!(ids.iter().all(|id| !id.is_empty()));
+            assert_ne!(ids[0], ids[1]);
+            if !first.is_empty() {
+                assert_eq!(ids, first);
+            }
+            first = ids;
+        }
+    }
+
     fn rollback() -> RTCSessionDescription {
         RTCSessionDescription {
             sdp_type: RTCSdpType::Rollback,

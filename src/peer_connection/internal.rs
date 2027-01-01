@@ -845,13 +845,24 @@ impl RTCPeerConnection {
 
         let only_one_rtp_transceiver = self.rtp_transceivers.len() == 1;
 
-        for incoming_track in incoming_tracks.into_iter() {
+        for mut incoming_track in incoming_tracks.into_iter() {
             if let Some(transceiver) = self.rtp_transceivers.iter_mut().find(|transceiver| {
                 transceiver.mid().as_ref() == Some(&incoming_track.mid)
                     && incoming_track.kind == transceiver.kind()
                     && transceiver.direction().has_recv()
             }) && let Some(receiver) = transceiver.receiver_mut()
             {
+                // A remote SSRC can be negotiated without MSID. RTP dispatch,
+                // track events and stats all use the receiver's track ID.
+                // Retain it when the same receiver is negotiated again.
+                if incoming_track.track_id.is_empty() {
+                    let previous = receiver.track().track_id();
+                    incoming_track.track_id = if previous.is_empty() {
+                        math_rand_alpha(32)
+                    } else {
+                        previous.clone()
+                    };
+                }
                 let mut receive_codings = vec![];
                 if !incoming_track.rids.is_empty() {
                     // for incoming_track with rids, defer adding track until received the first RTP
