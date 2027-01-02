@@ -416,7 +416,11 @@ pub(crate) fn track_details_from_sdp(s: &SessionDescription) -> Vec<TrackDetails
         // we will need to override tracks, and remove ssrcs.
         // This is in particular important for Firefox, as it uses both 'rid', 'simulcast'
         // and 'a=ssrc' lines.
-        if !track_id.is_empty() && !stream_id.is_empty() {
+        // Audio may be identified only by the negotiated MID until the
+        // first RTP packet supplies the SSRC. Still create a receiver track.
+        if (!track_id.is_empty() && !stream_id.is_empty())
+            || (codec_type == RtpCodecKind::Audio && tracks_in_media_section.is_empty())
+        {
             let rids = get_rids(media);
             if !rids.is_empty() {
                 let simulcast_track = TrackDetails {

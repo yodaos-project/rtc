@@ -39,6 +39,8 @@ pub(crate) struct RTCRtpReceiverInternal {
 
     receive_codings: Vec<RTCRtpCodingParameters>,
     receive_codecs: Vec<RTCRtpCodecParameters>,
+    // Set only for an undeclared SSRC learned from incoming audio.
+    learned_payload: Option<PayloadType>,
 
     last_returned_parameters: Option<RTCRtpReceiveParameters>,
 }
@@ -54,6 +56,7 @@ impl RTCRtpReceiverInternal {
             receive_codings,
 
             receive_codecs: vec![],
+            learned_payload: None,
             last_returned_parameters: None,
         }
     }
@@ -209,6 +212,30 @@ impl RTCRtpReceiverInternal {
 
     pub(crate) fn set_track(&mut self, track: MediaStreamTrack) {
         self.track = track;
+        self.learned_payload = None;
+    }
+
+    pub(crate) fn remember_audio_payload(&mut self, payload: PayloadType) {
+        if self.kind == RtpCodecKind::Audio {
+            self.learned_payload = Some(payload);
+        }
+    }
+
+    pub(crate) fn learned_audio_ssrc(&self) -> Option<SSRC> {
+        let payload = self.learned_payload?;
+        let ssrc = self.track.ssrcs().next()?;
+        let codec = self.track.codec(ssrc)?;
+        self.receive_codecs
+            .iter()
+            .any(|c| c.payload_type == payload && c.rtp_codec == *codec)
+            .then_some(ssrc)
+    }
+
+    pub(crate) fn clear_learned_audio(&mut self) {
+        if self.learned_payload.take().is_some() {
+            self.track = MediaStreamTrack::default();
+            self.receive_codings.clear();
+        }
     }
 
     pub(crate) fn stop(

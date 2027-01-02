@@ -843,15 +843,38 @@ impl RTCPeerConnection {
             vec![]
         };
 
+        let declared: HashSet<_> = incoming_tracks
+            .iter()
+            .flat_map(|t| [t.ssrc, t.rtx_ssrc, t.fec_ssrc])
+            .flatten()
+            .collect();
+        for t in &mut self.rtp_transceivers {
+            if !t.current_direction().has_recv()
+                && let Some(receiver) = t.receiver_mut()
+            {
+                receiver.clear_learned_audio();
+            }
+        }
         let only_one_rtp_transceiver = self.rtp_transceivers.len() == 1;
 
-        for incoming_track in incoming_tracks.into_iter() {
+        for mut incoming_track in incoming_tracks.into_iter() {
             if let Some(transceiver) = self.rtp_transceivers.iter_mut().find(|transceiver| {
                 transceiver.mid().as_ref() == Some(&incoming_track.mid)
                     && incoming_track.kind == transceiver.kind()
                     && transceiver.direction().has_recv()
             }) && let Some(receiver) = transceiver.receiver_mut()
             {
+                // A remote SSRC can be negotiated without MSID. RTP dispatch,
+                // track events and stats all use the receiver's track ID.
+                // Retain it when the same receiver is negotiated again.
+                if incoming_track.track_id.is_empty() {
+                    let previous = receiver.track().track_id();
+                    incoming_track.track_id = if previous.is_empty() {
+                        math_rand_alpha(32)
+                    } else {
+                        previous.clone()
+                    };
+                }
                 let mut receive_codings = vec![];
                 if !incoming_track.rids.is_empty() {
                     // for incoming_track with rids, defer adding track until received the first RTP
@@ -917,10 +940,19 @@ impl RTCPeerConnection {
                     //
                     // The bind happens once the codec is known, in the endpoint handler's
                     // `find_track_id_by_ssrc`.
-                } else if only_one_rtp_transceiver {
-                    // If the remote SDP has only one media rtp transceiver, the ssrc doesn't have to be explicitly declared
-                    // here, we should add a track but with 0 ssrc. The reason is to provide stream_id and track_id information for later usage
-                    // when received the first RTP packet. So, it is placeholder here.
+                } else if only_one_rtp_transceiver || incoming_track.kind == RtpCodecKind::Audio {
+                    // Peers may stop sending MID after we acknowledge an
+                    // SSRC. Keep that binding across an unchanged answer.
+                    if receiver.track().track_id() == &incoming_track.track_id
+                        && receiver.track().stream_id() == &incoming_track.stream_id
+                        && receiver
+                            .learned_audio_ssrc()
+                            .is_some_and(|ssrc| !declared.contains(&ssrc))
+                    {
+                        continue;
+                    }
+                    // For bundled audio, learn the SSRC only from a packet
+                    // carrying the negotiated MID. Never guess by arrival order.
                     receiver.set_track(MediaStreamTrack::new(
                         incoming_track.stream_id,
                         incoming_track.track_id,

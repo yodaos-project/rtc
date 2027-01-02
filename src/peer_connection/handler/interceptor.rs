@@ -236,7 +236,7 @@ impl<'a> InterceptorHandler<'a> {
         if self.bind_declared_ssrc(now, ssrc, payload_type) {
             return;
         }
-        if self.bind_undeclared_ssrc(now, ssrc, payload_type) {
+        if self.bind_undeclared_ssrc(now, ssrc, payload_type, rtp_header) {
             return;
         }
         self.bind_by_rid(now, ssrc, payload_type, rtp_header);
@@ -409,30 +409,50 @@ impl<'a> InterceptorHandler<'a> {
         true
     }
 
-    /// The single-media-section shortcut: an SSRC absent from the SDP, resolved by there being
-    /// only one place it could belong to.
+    /// Resolve an undeclared SSRC by negotiated MID or, for a single
+    /// media section, by the sole receiver. Never guess between sections.
     fn bind_undeclared_ssrc(
         &mut self,
         now: Instant,
         ssrc: SSRC,
         payload_type: PayloadType,
+        header: &rtp::Header,
     ) -> bool {
-        if self.rtp_transceivers.len() != 1 {
-            // it is multi-media-section case, let's use the rid path
-            return false;
-        }
-
-        if let Some(transceiver) = self.rtp_transceivers.first()
-            && let Some(receiver) = transceiver.receiver()
-            && !receiver.track().codings().is_empty()
-        {
-            // it is rid-based, let's use the rid path
-            return false;
-        }
-
-        let Some(transceiver) = self.rtp_transceivers.first_mut() else {
+        let id = if self.rtp_transceivers.len() == 1 {
+            0
+        } else {
+            let (extension, audio, _) =
+                self.media_engine
+                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
+                        uri: ::sdp::extmap::SDES_MID_URI.to_owned(),
+                    });
+            if !audio || !header.extension {
+                return false;
+            }
+            let Some(mid) = header.get_extension(extension as u8) else {
+                return false;
+            };
+            let Some(id) = self.rtp_transceivers.iter().position(|t| {
+                t.kind() == crate::rtp_transceiver::rtp_sender::RtpCodecKind::Audio
+                    && t.mid()
+                        .as_ref()
+                        .is_some_and(|m| m.as_bytes() == mid.as_ref())
+            }) else {
+                return false;
+            };
+            id
+        };
+        let Some(transceiver) = self.rtp_transceivers.get_mut(id) else {
             return false;
         };
+        if !transceiver.current_direction().has_recv()
+            || transceiver
+                .receiver()
+                .as_ref()
+                .is_none_or(|r| !r.track().codings().is_empty())
+        {
+            return false;
+        }
         // Get kind and mid before borrowing receiver mutably
         let kind = transceiver.kind();
         let mid = transceiver.mid().clone().unwrap_or_default();
@@ -480,15 +500,14 @@ impl<'a> InterceptorHandler<'a> {
             .track_mut()
             .set_codec_by_ssrc(codec.rtp_codec, ssrc);
         assert!(new_entry);
+        receiver.remember_audio_payload(payload_type);
 
         // Create inbound stream accumulator before firing OnOpen event
         // Note: undeclared SSRC case doesn't have RTX/FEC info
-        self.stats.get_or_create_inbound_rtp_streams(
-            ssrc, kind, &track_id, &mid, None, None,
-            0, // Undeclared SSRC is always for the first transceiver
-        );
+        self.stats
+            .get_or_create_inbound_rtp_streams(ssrc, kind, &track_id, &mid, None, None, id);
 
-        self.emit_on_open(now, 0, track_id, stream_id, ssrc, None);
+        self.emit_on_open(now, id, track_id, stream_id, ssrc, None);
         true
     }
 
@@ -1193,6 +1212,113 @@ mod stream_binding_tests {
             self.bound.lock().unwrap().push(info.clone());
         }
         fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    }
+
+    #[test]
+    fn bundled_audio_with_no_ssrc_requires_the_negotiated_mid() {
+        use crate::peer_connection::RTCPeerConnectionBuilder;
+        use crate::peer_connection::handler::endpoint::{EndpointHandler, EndpointHandlerContext};
+        use crate::peer_connection::sdp::RTCSessionDescription;
+        let now = Instant::now();
+        let mid_uri = ::sdp::extmap::SDES_MID_URI;
+        let make_pc = || {
+            let mut me = MediaEngine::default();
+            me.register_default_codecs().unwrap();
+            me.register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: mid_uri.into(),
+                },
+                RtpCodecKind::Audio,
+                None,
+            )
+            .unwrap();
+            RTCPeerConnectionBuilder::new()
+                .with_media_engine(me)
+                .build(now)
+                .unwrap()
+        };
+        let mut sender = make_pc();
+        let mut peer = make_pc();
+        for id in ["one", "two"] {
+            sender
+                .add_track(MediaStreamTrack::new(
+                    id.into(),
+                    id.into(),
+                    id.into(),
+                    RtpCodecKind::Audio,
+                    vec![Default::default()],
+                ))
+                .unwrap();
+        }
+        let mut ctx = InterceptorHandlerContext::default();
+        let mut stats = RTCStatsAccumulator::new();
+        let mut endpoint = EndpointHandlerContext::default();
+        for round in 0..2 {
+            let offer = sender.create_offer(None).unwrap();
+            let sdp = offer
+                .sdp
+                .split("\r\n")
+                .filter(|line| !line.contains("msid:") && !line.starts_with("a=ssrc:"))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            sender.set_local_description(now, offer).unwrap();
+            peer.set_remote_description(now, RTCSessionDescription::offer(sdp).unwrap())
+                .unwrap();
+            let answer = peer.create_answer(None).unwrap();
+            peer.set_local_description(now, answer.clone()).unwrap();
+            sender.set_remote_description(now, answer).unwrap();
+            let (ext, _, _) =
+                peer.media_engine
+                    .get_header_extension_id(RTCRtpHeaderExtensionCapability {
+                        uri: mid_uri.into(),
+                    });
+            for (id, ssrc) in [(1, 10), (0, 12)] {
+                let t = &peer.rtp_transceivers[id];
+                let mid = t.mid().clone().unwrap();
+                let track_id = t.receiver().as_ref().unwrap().track().track_id().clone();
+                let mut header = rtp::Header {
+                    payload_type: 111,
+                    ssrc,
+                    ..Default::default()
+                };
+                let mut handler = InterceptorHandler::new(
+                    &mut ctx,
+                    &mut peer.rtp_transceivers,
+                    &peer.media_engine,
+                    peer.interceptor.as_mut(),
+                    &mut stats,
+                );
+                if round == 0 {
+                    assert!(!handler.bind_undeclared_ssrc(now, ssrc, 111, &header));
+                    header
+                        .set_extension(ext as u8, Bytes::from_static(b"x"))
+                        .unwrap();
+                    assert!(!handler.bind_undeclared_ssrc(now, ssrc, 111, &header));
+                    header.set_extension(ext as u8, Bytes::from(mid)).unwrap();
+                }
+                handler.ensure_remote_stream_bound(now, &header);
+                let mut sink =
+                    EndpointHandler::new(&mut endpoint, &mut peer.rtp_transceivers, &mut stats);
+                sink.handle_read(TaggedRTCMessageInternal {
+                    now,
+                    transport: TransportContext::default(),
+                    message: RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtp(
+                        rtp::Packet {
+                            header,
+                            ..Default::default()
+                        },
+                    ))),
+                })
+                .unwrap();
+                let RTCMessageInternal::Rtp(RTPMessage::TrackPacket(packet)) =
+                    sink.poll_read().unwrap().message
+                else {
+                    panic!("expected RTP")
+                };
+                assert_eq!(packet.track_id, track_id);
+            }
+            assert_eq!(ctx.event_outs.len(), 2, "each receiver opens only once");
+        }
     }
 
     /// A receiver for a remote track whose SSRC was declared in the SDP but whose codec is not yet

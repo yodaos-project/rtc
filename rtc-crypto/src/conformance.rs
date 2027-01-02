@@ -25,6 +25,7 @@ fn assert_basic_capabilities(crypto: &dyn RTCCrypto) {
     let capabilities = [
         CryptoAlgorithm::Hash(HashAlgorithm::Md5),
         CryptoAlgorithm::Hash(HashAlgorithm::Sha256),
+        CryptoAlgorithm::Hash(HashAlgorithm::Sha512),
         CryptoAlgorithm::Hmac(HmacAlgorithm::Sha1),
         CryptoAlgorithm::Hmac(HmacAlgorithm::Sha256),
         CryptoAlgorithm::BlockCipher(BlockCipherAlgorithm::Aes128),
@@ -84,6 +85,12 @@ pub fn assert_hashes_and_hmac(crypto: &dyn RTCCrypto) {
     assert_eq!(
         crypto.hash(HashAlgorithm::Md5, b"abc").unwrap(),
         bytes("900150983cd24fb0d6963f7d28e17f72")
+    );
+    assert_eq!(
+        crypto.hash(HashAlgorithm::Sha512, b"abc").unwrap(),
+        bytes(
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        )
     );
     assert_eq!(
         crypto.hash(HashAlgorithm::Sha256, b"abc").unwrap(),

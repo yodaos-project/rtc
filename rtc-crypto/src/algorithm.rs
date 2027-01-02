@@ -6,6 +6,8 @@ pub enum HashAlgorithm {
     Md5,
     /// SHA-256.
     Sha256,
+    /// SHA-512.
+    Sha512,
 }
 
 /// Algorithms accepted by the HMAC operations.

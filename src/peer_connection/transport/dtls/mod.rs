@@ -200,39 +200,18 @@ impl DtlsTransport {
         // need this. libp2p's WebRTC-Direct is the canonical case: the server synthesizes the
         // client's offer locally with a placeholder fingerprint and authenticates the peer
         // afterwards with a Noise handshake over the data channel.
-        let verify_peer_certificate: Option<VerifyPeerCertificateFn> =
-            if !self.disable_certificate_fingerprint_verification {
-                let fingerprint_crypto = self.crypto_provider.clone();
-                Some(Arc::new(
-                    move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| -> Result<()> {
-                        if certs.is_empty() {
-                            return Err(Error::ErrNonCertificate);
-                        }
-
-                        for fp in &remote_fingerprints {
-                            if fp.algorithm != "sha-256" {
-                                return Err(Error::ErrUnsupportedFingerprintAlgorithm);
-                            }
-
-                            let hashed = fingerprint_crypto
-                                .crypto()
-                                .hash(HashAlgorithm::Sha256, &certs[0])
-                                .map_err(|error| Error::Crypto(error.to_string()))?;
-                            let values: Vec<String> =
-                                hashed.iter().map(|x| format! {"{x:02x}"}).collect();
-                            let remote_value = values.join(":").to_lowercase();
-
-                            if remote_value == fp.value.to_lowercase() {
-                                return Ok(());
-                            }
-                        }
-
-                        Err(Error::ErrNoMatchingCertificateFingerprint)
-                    },
-                ))
-            } else {
-                None
-            };
+        let verify_peer_certificate: Option<VerifyPeerCertificateFn> = if !self
+            .disable_certificate_fingerprint_verification
+        {
+            let fingerprint_crypto = self.crypto_provider.clone();
+            Some(Arc::new(
+                move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| -> Result<()> {
+                    verify_fingerprints(fingerprint_crypto.crypto(), certs, &remote_fingerprints)
+                },
+            ))
+        } else {
+            None
+        };
 
         let certificate = if let Some(cert) = self.certificates.first() {
             cert.dtls_certificate.clone()
@@ -321,6 +300,38 @@ impl DtlsTransport {
     }
 }
 
+fn verify_fingerprints(
+    crypto: &dyn crypto::RTCCrypto,
+    certs: &[Vec<u8>],
+    remote_fingerprints: &[fingerprint::RTCDtlsFingerprint],
+) -> Result<()> {
+    if certs.is_empty() {
+        return Err(Error::ErrNonCertificate);
+    }
+
+    for fp in remote_fingerprints {
+        let algorithm = if fp.algorithm.eq_ignore_ascii_case("sha-256") {
+            HashAlgorithm::Sha256
+        } else if fp.algorithm.eq_ignore_ascii_case("sha-512") {
+            HashAlgorithm::Sha512
+        } else {
+            return Err(Error::ErrUnsupportedFingerprintAlgorithm);
+        };
+
+        let hashed = crypto
+            .hash(algorithm, &certs[0])
+            .map_err(|error| Error::Crypto(error.to_string()))?;
+        let values: Vec<String> = hashed.iter().map(|x| format!("{x:02x}")).collect();
+        let remote_value = values.join(":");
+
+        if remote_value.eq_ignore_ascii_case(&fp.value) {
+            return Ok(());
+        }
+    }
+
+    Err(Error::ErrNoMatchingCertificateFingerprint)
+}
+
 fn srtp_profile(
     profile: SrtpProtectionProfile,
 ) -> Option<srtp::protection_profile::ProtectionProfile> {
@@ -398,6 +409,47 @@ mod tests {
             crypto_provider: crypto::default_provider().expect("test crypto provider"),
         })
         .expect("a self-signed ECDSA certificate is generated when none is supplied")
+    }
+
+    #[test]
+    fn fingerprints_authenticate_only_the_leaf_and_selected_digest() {
+        let provider = crypto::default_provider().unwrap();
+        let crypto = provider.crypto();
+        let certs = vec![b"leaf".to_vec(), b"issuer".to_vec()];
+        let check = |algorithm: &str, value: String, chain: &[Vec<u8>]| {
+            let fp = fingerprint::RTCDtlsFingerprint {
+                algorithm: algorithm.into(),
+                value,
+            };
+            verify_fingerprints(crypto, chain, &[fp])
+        };
+        for (name, algorithm) in [
+            ("SHA-256", HashAlgorithm::Sha256),
+            ("sha-512", HashAlgorithm::Sha512),
+        ] {
+            let mut digest = crypto.hash(algorithm, &certs[0]).unwrap();
+            let format = |d: &[u8]| {
+                d.iter()
+                    .map(|x| format!("{x:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(":")
+            };
+            let value = format(&digest);
+            check(name, value.clone(), &certs).unwrap();
+            assert!(check(name, value.clone(), &[]).is_err());
+            assert!(check(name, value.clone(), &[certs[1].clone(), certs[0].clone()]).is_err());
+            assert!(check(name, value.replace(':', ""), &certs).is_err());
+            assert!(check(name, value[3..].into(), &certs).is_err());
+            assert!(matches!(
+                check("sha-1", value, &certs),
+                Err(Error::ErrUnsupportedFingerprintAlgorithm)
+            ));
+            digest[0] ^= 1;
+            assert!(matches!(
+                check(name, format(&digest), &certs),
+                Err(Error::ErrNoMatchingCertificateFingerprint)
+            ));
+        }
     }
 
     fn remote_params() -> RTCDtlsParameters {
