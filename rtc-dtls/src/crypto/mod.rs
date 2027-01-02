@@ -33,7 +33,7 @@ use crypto::{
     PublicKey, PublicKeyEncoding, RTCCrypto, SignatureScheme as CryptoSignatureScheme, SigningKey,
 };
 #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
+use rcgen::KeyPair;
 
 use crate::curve::named_curve::*;
 use crate::record_layer::record_layer_header::*;
@@ -67,17 +67,16 @@ pub struct Certificate {
 
 impl Certificate {
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-    /// Generates a self-signed certificate, importing its key into `provider`.
+    /// Generates a self-signed ECDSA P-256 certificate and imports its key into `crypto`.
     pub fn generate_self_signed(
         subject_alt_names: impl Into<Vec<String>>,
         crypto: &dyn RTCCrypto,
     ) -> Result<Self> {
-        let CertifiedKey { cert, signing_key } = generate_simple_self_signed(subject_alt_names)
-            .map_err(|error| Error::Other(error.to_string()))?;
-        Ok(Certificate {
-            certificate: vec![cert.der().to_owned()],
-            private_key: CryptoPrivateKey::from_key_pair(&signing_key, crypto)?,
-        })
+        Self::generate_self_signed_with_alg(
+            subject_alt_names,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            crypto,
+        )
     }
 
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
@@ -455,6 +454,33 @@ pub(crate) fn generate_aead_additional_data(h: &RecordLayerHeader, payload_len: 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn default_certificate_uses_p256() -> Result<()> {
+        let provider = crypto::default_provider().map_err(crypto_error)?;
+        let cert =
+            Certificate::generate_self_signed(vec!["localhost".to_owned()], provider.crypto())?;
+
+        assert!(
+            cert.private_key
+                .signing_key
+                .supports(CryptoSignatureScheme::EcdsaP256Sha256)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_p384_is_not_replaced_with_p256() -> Result<()> {
+        let provider = crypto::default_provider().map_err(crypto_error)?;
+        let result = Certificate::generate_self_signed_with_alg(
+            vec!["localhost".to_owned()],
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            provider.crypto(),
+        );
+
+        assert!(matches!(result, Err(Error::Other(msg)) if msg == "Unsupported key_pair"));
+        Ok(())
+    }
 
     #[test]
     fn test_certificate_serialize_pem_and_from_pem() -> Result<()> {
